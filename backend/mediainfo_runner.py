@@ -175,7 +175,6 @@ def _probe_moov_stitch(url: str, cl: int, timeout: int, log: Callable[[str], Non
     # ftyp 长度因文件而异，多/少字节会让 moov 偏移错位 → mediainfo truncation）
     ftyp_bytes = _get_ftyp(url, timeout)
     stitched = Path(tempfile.mktemp(suffix=".mp4"))
-    stitched = Path(tempfile.mktemp(suffix=".mp4"))
     try:
         stitched.write_bytes(ftyp_bytes + moov_bytes)
         mi = _run_mediainfo(stitched)
