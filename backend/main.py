@@ -38,18 +38,17 @@ from pydantic import BaseModel, Field
 
 from backend.config import (
     AppConfig, Library, get_config, load_config, save_config,
-    resolve_media_path, resolve_library, split_lib_path,
+    resolve_library, split_lib_path,
 )
 from backend.nfo_handler import (
     NfoStatus, analyze_nfo, find_nfo_for_strm,
     STATUS_LABELS, STATUS_COLORS
 )
-from backend.ffprobe_runner import run_ffprobe_sync
 from backend.file_browser import (
     browse_directory, EntryType, StatusCount,
 )
 from backend import file_browser
-from backend.task_manager import task_manager, TaskStatus
+from backend.task_manager import task_manager, TaskStatus, probe_strm
 from backend.media_index import media_index
 
 # ─── 应用初始化 ────────────────────────────────────────────────
@@ -389,7 +388,8 @@ async def get_nfo(path: str):
 @app.get("/api/ffprobe")
 async def probe_only(path: str):
     """
-    仅运行 FFprobe，不写入 NFO
+    仅探测媒体信息，不写入 NFO
+    引擎与注入一致：库配 media_url_root → mediainfo(HTTP) 优先，失败自动回退 ffprobe
     path: "<库id>/<库内相对路径>"
     """
     config = get_config()
@@ -398,17 +398,12 @@ async def probe_only(path: str):
     except ValueError as e:
         raise HTTPException(404, str(e))
 
-    media_base = resolve_media_path(strm_path, config)
-    if media_base is None:
-        raise HTTPException(404, "该路径不属于任何库")
-
     result = await asyncio.get_event_loop().run_in_executor(
         None,
-        run_ffprobe_sync,
-        media_base,
-        config.guess_extensions,
+        probe_strm,
+        config,
+        strm_path,
         config.ffprobe_timeout,
-        None,
     )
 
     return {

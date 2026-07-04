@@ -406,6 +406,17 @@ async function loadDirStats(dirPath, badgeEl) {
   if (counts) renderDirBadge(badgeEl, counts);
 }
 
+/** 注入完成后强制重扫该目录子树，刷新其徽章（含扫描后新增文件 / 新状态）。 */
+async function forceRefreshDirBadge(dirPath) {
+  if (!dirPath) return;
+  try {
+    const counts = await GET(`/api/scan?path=${encodeURIComponent(dirPath)}&force=1`);
+    scanCache[dirPath] = counts;
+    const badgeEl = document.querySelector(`.tree-dir-badge[data-dir-path="${cssEscape(dirPath)}"]`);
+    if (badgeEl) renderDirBadge(badgeEl, counts);
+  } catch (e) { /* 静默 */ }
+}
+
 function renderDirBadge(el, counts) {
   if (!counts || counts.total === 0) { el.textContent = ''; return; }
   // 索引覆盖度徽章：全已索引✓、部分未索引⚠、全未索引○
@@ -1096,7 +1107,10 @@ function watchTask(taskId) {
         if (reloadDir) reloadDirChildren(reloadDir).catch(() => {});
         if (currentFile) selectFile(currentFile);
       }, 800);
-      setTimeout(() => refreshGlobalStats(), 1000);
+      setTimeout(async () => {
+        await refreshGlobalStats();               // 顶栏统计（会清前端 scanCache）
+        if (reloadDir) forceRefreshDirBadge(reloadDir);  // 再强制重扫该目录，刷新徽章并回填缓存
+      }, 1000);
     }
   };
 

@@ -160,6 +160,35 @@ def _setup_with_media(tmp_path):
     return root
 
 
+def test_ffprobe_endpoint_prefers_mediainfo(tmp_path, monkeypatch):
+    """/api/ffprobe（仅探测）与注入引擎一致：库配 media_url_root → 优先走 mediainfo。"""
+    import backend.media_index as mi_mod
+    from backend.media_index import media_index
+    from backend import mediainfo_runner
+    from backend.ffprobe_runner import ProbeResult
+    monkeypatch.setattr(mi_mod, "_INDEX_FILE", tmp_path / "media_index.json")
+    root = _setup_with_media(tmp_path)  # A.strm + A.mp4，media_path=root（同目录匹配）
+    config._config_cache.libraries[0].media_url_root = "https://openlist.novaw.de/d/115/Media"
+    media_index._data = None
+    media_index.load()
+    media_index.refresh_index("lib1", root, ["trailers"], [".mp4", ".mkv"])
+
+    called = {"mi": 0}
+    def fake_probe(url, timeout, stop_event, log):
+        called["mi"] += 1
+        return ProbeResult(success=True, data={"streams": [
+            {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
+             "r_frame_rate": "30.000", "duration": "100"}], "format": {"duration": "100"}},
+            tried_path=url, tried_extension=None, error=None, error_type=None, raw_stderr=None)
+    monkeypatch.setattr(mediainfo_runner, "probe", fake_probe)
+
+    client = TestClient(app)
+    r = client.get("/api/ffprobe?path=lib1/Movie/A/A.strm")
+    assert r.status_code == 200
+    assert called["mi"] == 1, "仅探测应优先走 mediainfo（与注入一致），而非直接 ffprobe"
+    assert r.json()["success"] is True
+
+
 def test_media_index_refresh_runs_as_background_job(tmp_path, monkeypatch):
     """刷新端点立即返回 job_id，后台完成可查状态。"""
     import backend.media_index as mi_mod

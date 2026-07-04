@@ -26,7 +26,7 @@ from backend.config import AppConfig, resolve_media_path, resolve_library, split
 from backend.nfo_handler import (
     NfoStatus, analyze_nfo, find_nfo_for_strm, inject_mediainfo, inject_mock_mediainfo_to_nfo
 )
-from backend.ffprobe_runner import probe_with_retry
+from backend.ffprobe_runner import probe_with_retry, ProbeResult
 from backend import mediainfo_runner
 from backend.media_index import media_index
 from backend.openlist_resolver import resolve as resolve_openlist_url
@@ -137,6 +137,60 @@ class Task:
             "finished_at": self.finished_at,
             "log_count": len(self.logs),
         }
+
+
+# ─── 探测引擎（注入任务与 /api/ffprobe 仅探测共用，保证两处引擎选择/回退一致）──
+
+def _probe_via_mediainfo(config, lib, strm_path, timeout, stop_event, log):
+    """mediainfo(HTTP) 探测。返回 ProbeResult；连媒体文件名都查不到（无法发起）返回 None。"""
+    try:
+        strm_rel = strm_path.relative_to(Path(lib.strm_path)).as_posix()
+    except ValueError:
+        strm_rel = strm_path.name
+    media_name = media_index.get(lib.id, strm_rel)
+    if not media_name:
+        return None
+    url = resolve_openlist_url(lib.media_url_root, strm_rel, media_name)
+    return mediainfo_runner.probe(url, timeout, stop_event, log)
+
+
+def _probe_via_ffprobe(config, strm_path, timeout, stop_event, log):
+    """ffprobe 本地 FUSE 探测。不属于任何库时返回失败结果。"""
+    media_base = resolve_media_path(strm_path, config)
+    if media_base is None:
+        return ProbeResult(success=False, data=None, tried_path=str(strm_path),
+                           tried_extension=None, error="该路径不属于任何库",
+                           error_type="other", raw_stderr=None)
+    return probe_with_retry(
+        base_path=media_base,
+        extensions=config.guess_extensions,
+        timeout=timeout,
+        max_retries=config.max_retries,
+        retry_delay=config.retry_delay,
+        forbidden_retry_delay=config.forbidden_retry_delay,
+        log_callback=log,
+        stop_event=stop_event,
+    )
+
+
+def probe_strm(config, strm_path, timeout, stop_event=None, log_cb=None):
+    """按库配置选引擎探测 STRM 对应媒体：mediainfo(HTTP) 优先，未成功自动回退 ffprobe。
+
+    纯同步（供 run_in_executor 调用），不写 NFO。注入任务与 /api/ffprobe（仅探测）
+    共用本函数，保证两者引擎选择与回退行为一致。
+    """
+    def log(msg):
+        if log_cb:
+            log_cb(msg)
+    lib = resolve_library(strm_path, config)
+    if lib and lib.media_url_root:
+        result = _probe_via_mediainfo(config, lib, strm_path, timeout, stop_event, log)
+        # mediainfo 成功或被取消 → 用该结果；否则（失败/无法发起）回退 ffprobe
+        if result is not None and (result.success or result.error_type == "cancelled"):
+            return result
+        reason = "媒体索引未找到文件名" if result is None else f"{result.error_type}: {result.error}"
+        log(f"⤷ mediainfo 未成功（{reason}），回退 ffprobe 本地探测…")
+    return _probe_via_ffprobe(config, strm_path, timeout, stop_event, log)
 
 
 class TaskManager:
@@ -337,6 +391,21 @@ class TaskManager:
                         if not task.force:
                             continue
                     pending.append((e.strm_path, e.nfo_path, e.detail))
+                # 补扫缓存外新文件：只列 .strm（廉价），仅对缓存没有的读 NFO，
+                # 避免扫描后新增的文件被空缓存快照静默跳过（否则批量注入会漏掉它们）
+                cached_paths = {e.strm_path for e in cached_entries}
+                all_strm = await asyncio.get_event_loop().run_in_executor(
+                    self._executor, fb.get_strm_files_in_path,
+                    abs_target, config.exclude_dirs, recursive,
+                )
+                new_files = [sf for sf in all_strm if sf not in cached_paths]
+                if new_files:
+                    self._log(task, "info", f"发现 {len(new_files)} 个缓存外新文件，补扫其 NFO")
+                    new_pending = await asyncio.get_event_loop().run_in_executor(
+                        self._executor, self._filter_strm_files,
+                        new_files, filter_statuses, task.force,
+                    )
+                    pending.extend(new_pending)
             else:
                 self._log(task, "info", "缓存未命中/过期，重新扫描 NFO")
                 strm_files = await asyncio.get_event_loop().run_in_executor(
@@ -464,6 +533,9 @@ class TaskManager:
             except Exception:
                 pass  # 翻新失败不影响任务
 
+    # ─── 探测引擎 ────────────────────────────────────────────
+    # 引擎选择/回退逻辑抽到模块级 probe_strm（与 /api/ffprobe 共用），见文件上方。
+
     # ─── 单文件处理 ──────────────────────────────────────────
 
     async def _process_strm_file(self, task, config, strm_path, nfo_path, detail):
@@ -522,50 +594,11 @@ class TaskManager:
             self._emit_progress(task)
             return
 
-        # ── 探测引擎分流：lib 有 media_url_root 走 mediainfo，否则 ffprobe ──
-        lib = resolve_library(strm_path, config)
-        if lib and lib.media_url_root:
-            try:
-                strm_rel = strm_path.relative_to(Path(lib.strm_path)).as_posix()
-            except ValueError:
-                strm_rel = strm_path.name
-            media_name = media_index.get(lib.id, strm_rel)
-            if not media_name:
-                self._log(task, "error", "   ✗ 媒体索引未找到该 STRM 的媒体文件名（请右键目录刷新媒体文件名索引）")
-                task.progress.processed += 1
-                task.progress.failed += 1
-                task.progress.err_not_found += 1
-                self._emit_progress(task)
-                return
-            url = resolve_openlist_url(lib.media_url_root, strm_rel, media_name)
-            loop = asyncio.get_event_loop()
-            probe_result = await loop.run_in_executor(
-                self._executor,
-                lambda: mediainfo_runner.probe(url, task.timeout, task._stop_thread, log_cb)
-            )
-        else:
-            media_base = resolve_media_path(strm_path, config)
-            if media_base is None:
-                self._log(task, "error", "   ✗ 该路径不属于任何库")
-                task.progress.processed += 1
-                task.progress.failed += 1
-                task.progress.err_other += 1
-                self._emit_progress(task)
-                return
-            loop = asyncio.get_event_loop()
-            probe_result = await loop.run_in_executor(
-                self._executor,
-                lambda: probe_with_retry(
-                    base_path=media_base,
-                    extensions=config.guess_extensions,
-                    timeout=task.timeout,
-                    max_retries=config.max_retries,
-                    retry_delay=config.retry_delay,
-                    forbidden_retry_delay=config.forbidden_retry_delay,
-                    log_callback=log_cb,
-                    stop_event=task._stop_thread,
-                )
-            )
+        # ── 探测：mediainfo(HTTP) 优先，失败自动回退 ffprobe（与 /api/ffprobe 共用 probe_strm）──
+        loop = asyncio.get_event_loop()
+        probe_result = await loop.run_in_executor(
+            self._executor, probe_strm, config, strm_path, task.timeout, task._stop_thread, log_cb
+        )
 
         # 处理 FFprobe 结果
         if probe_result.error_type == "cancelled":
