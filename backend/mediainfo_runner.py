@@ -108,6 +108,12 @@ def _has_tracks(mi: dict) -> bool:
     return any(t.get("@type") in ("Video", "Audio") for t in tracks)
 
 
+def _has_video(mi: dict) -> bool:
+    """结果里是否真有 Video track。尾段裸数据可能只认出 Audio track（视频轨信息在 moov 里），那种假成功没有视频流、注入必被拒，不能据此判成功，须继续走 moov-stitch 兜底。"""
+    tracks = (mi or {}).get("media", {}).get("track", [])
+    return any(t.get("@type") == "Video" for t in tracks)
+
+
 def _locate_moov(tail: bytes, tail_start: int) -> Optional[tuple]:
     """在尾段里扫描 'moov' box type，返回 (moov_box_file_offset, moov_size)。
 
@@ -215,6 +221,9 @@ def probe(url: str, timeout: int, stop_event: Optional[threading.Event],
             start = cl - HEAD_BYTES
             if _download_range(url, start, cl - 1, timeout, tmp_path):
                 mi = _run_mediainfo(tmp_path)
+                if mi and _has_tracks(mi) and not _has_video(mi):
+                    log("   尾50MB有track但无视频流，继续moov-stitch兜底")
+                    mi = None
                 if mi and _has_tracks(mi):
                     data = _mi_to_ffprobe_dict(json.dumps(mi))
                     log("   ✓ mediainfo 解析成功(尾50MB)")
