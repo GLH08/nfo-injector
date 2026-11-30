@@ -203,10 +203,13 @@ class TaskManager:
         # 全局并发控制
         self._active_ffprobe_count = 0
         self._concurrency_cond = None
+        self._concurrency_loop = None
 
     async def _acquire_global_slot(self, max_concurrency: int, cancel_event: asyncio.Event) -> bool:
-        if self._concurrency_cond is None:
+        loop = asyncio.get_running_loop()
+        if self._concurrency_cond is None or (self._concurrency_loop is not loop and self._active_ffprobe_count == 0):
             self._concurrency_cond = asyncio.Condition()
+            self._concurrency_loop = loop
 
         async with self._concurrency_cond:
             while self._active_ffprobe_count >= max_concurrency:
@@ -279,6 +282,7 @@ class TaskManager:
             task.status = TaskStatus.CANCELLED
             task.finished_at = datetime.now().isoformat()
             self._emit_status(task)
+            self._broadcast(task_id, {"type": "done", "task_id": task_id, "status": task.status})
             return True
 
         if task.status == TaskStatus.RUNNING:
@@ -297,6 +301,7 @@ class TaskManager:
         ]
         for tid in finished:
             del self._tasks[tid]
+            self._ws_subscribers.pop(tid, None)
 
     # ─── WebSocket ───────────────────────────────────────────
 
@@ -385,19 +390,23 @@ class TaskManager:
             if cached_entries is not None:
                 self._log(task, "info", f"复用扫描缓存（{len(cached_entries)} 文件），跳过重扫")
                 filter_statuses = {NfoStatus(s) for s in task.filter_status} if task.filter_status else None
-                pending = []
-                for e in cached_entries:
-                    if filter_statuses and e.status not in filter_statuses:
-                        if not task.force:
-                            continue
-                    pending.append((e.strm_path, e.nfo_path, e.detail))
-                # 补扫缓存外新文件：只列 .strm（廉价），仅对缓存没有的读 NFO，
-                # 避免扫描后新增的文件被空缓存快照静默跳过（否则批量注入会漏掉它们）
-                cached_paths = {e.strm_path for e in cached_entries}
+                # 廉价列出当前 scope 下实际存在的 .strm 文件：
+                # 1) 保证 scope="directory" 时不越界处理子目录缓存条目
+                # 2) 剔除缓存后已从磁盘删除的文件
+                # 3) 补扫缓存外新增文件（仅对新文件读 NFO）
                 all_strm = await asyncio.get_event_loop().run_in_executor(
                     self._executor, fb.get_strm_files_in_path,
                     abs_target, config.exclude_dirs, recursive,
                 )
+                all_strm_set = set(all_strm)
+                scoped_cached = [e for e in cached_entries if e.strm_path in all_strm_set]
+                pending = []
+                for e in scoped_cached:
+                    if filter_statuses and e.status not in filter_statuses:
+                        if not task.force:
+                            continue
+                    pending.append((e.strm_path, e.nfo_path, e.detail))
+                cached_paths = {e.strm_path for e in scoped_cached}
                 new_files = [sf for sf in all_strm if sf not in cached_paths]
                 if new_files:
                     self._log(task, "info", f"发现 {len(new_files)} 个缓存外新文件，补扫其 NFO")
@@ -451,21 +460,31 @@ class TaskManager:
             task.progress.total = len(pending)
             self._emit_progress(task)
 
+            task_sem = asyncio.Semaphore(max(1, task.concurrency))
+
             async def process_one(sf, nfo_path, detail):
-                # 在获取全局槽位前先检查取消
+                # 在获取并发槽位前先检查取消
                 if task._cancel_async.is_set():
+                    task.progress.cancelled += 1
                     return
 
-                acquired = await self._acquire_global_slot(config.max_concurrency, task._cancel_async)
-                if not acquired:
-                    return
-
-                try:
+                async with task_sem:
                     if task._cancel_async.is_set():
+                        task.progress.cancelled += 1
                         return
-                    await self._process_strm_file(task, config, sf, nfo_path, detail)
-                finally:
-                    await self._release_global_slot()
+
+                    acquired = await self._acquire_global_slot(config.max_concurrency, task._cancel_async)
+                    if not acquired:
+                        task.progress.cancelled += 1
+                        return
+
+                    try:
+                        if task._cancel_async.is_set():
+                            task.progress.cancelled += 1
+                            return
+                        await self._process_strm_file(task, config, sf, nfo_path, detail)
+                    finally:
+                        await self._release_global_slot()
 
             await asyncio.gather(*[
                 process_one(sf, nfo_path, detail)
@@ -496,7 +515,7 @@ class TaskManager:
             task.finished_at = datetime.now().isoformat()
             self._emit_status(task)
             self._emit_progress(task)
-            self._broadcast(task.task_id, {"type": "done", "task_id": task.task_id})
+            self._broadcast(task.task_id, {"type": "done", "task_id": task.task_id, "status": task.status})
 
     def _log_error_summary(self, task: Task):
         """打印错误汇总"""
@@ -530,8 +549,8 @@ class TaskManager:
         if lib:
             try:
                 update_file_cache_entry(lib.id, strm_path, Path(lib.strm_path))
-            except Exception:
-                pass  # 翻新失败不影响任务
+            except Exception as e:
+                logger.warning(f"翻新扫描缓存失败 {strm_path}: {e}")
 
     # ─── 探测引擎 ────────────────────────────────────────────
     # 引擎选择/回退逻辑抽到模块级 probe_strm（与 /api/ffprobe 共用），见文件上方。
@@ -600,10 +619,9 @@ class TaskManager:
             self._executor, probe_strm, config, strm_path, task.timeout, task._stop_thread, log_cb
         )
 
-        # 处理 FFprobe 结果
-        if probe_result.error_type == "cancelled":
+        # 处理探测结果（包括探测期间或刚结束时触发取消）
+        if probe_result.error_type == "cancelled" or task._cancel_async.is_set():
             self._log(task, "warning", "   ⏹ 已取消")
-            task.progress.processed += 1
             task.progress.cancelled += 1
             self._emit_progress(task)
             return

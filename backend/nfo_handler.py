@@ -4,11 +4,135 @@
 NFO 文件解析、状态判断（4档）、MediaInfo 注入
 """
 
+import logging
+import os
+import tempfile
+import threading
+import weakref
 import xml.etree.ElementTree as ET
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from dataclasses import dataclass, field
+
+logger = logging.getLogger("nfo-injector")
+
+
+class _PathLock:
+    """可弱引用的单路径互斥锁，防止并发写入同一 NFO 产生竞态损坏。"""
+    def __init__(self):
+        self.lock = threading.Lock()
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: "weakref.WeakValueDictionary[str, _PathLock]" = weakref.WeakValueDictionary()
+
+
+def _get_nfo_lock(nfo_path: Path) -> _PathLock:
+    key = os.path.abspath(str(nfo_path))
+    with _PATH_LOCKS_GUARD:
+        holder = _PATH_LOCKS.get(key)
+        if holder is None:
+            holder = _PathLock()
+            _PATH_LOCKS[key] = holder
+        return holder
+
+
+def _atomic_write_xml(tree: ET.ElementTree, nfo_path: Path) -> None:
+    """同目录写临时文件再 os.replace 原子替换，防止写中断或并发读导致 NFO 损坏。"""
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(nfo_path.parent),
+            prefix=f".{nfo_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            tree.write(f, encoding="utf-8", xml_declaration=True)
+            f.flush()
+        os.replace(tmp_path, nfo_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+
+
+def _parse_positive_bitrate(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    try:
+        num = int(float(str(val).strip()))
+        return str(num) if num > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_bitrate(
+    stream: Dict[str, Any],
+    format_data: Optional[Dict[str, Any]] = None,
+    allow_format_fallback: bool = False,
+) -> Optional[str]:
+    """提取流码率（bps 字符串）：stream.bit_rate → tags.BPS* →（仅视频）format.bit_rate。"""
+    br = _parse_positive_bitrate(stream.get("bit_rate"))
+    if br:
+        return br
+    tags = stream.get("tags") or {}
+    if isinstance(tags, dict):
+        # 优先精确 BPS，其次 BPS-*（MKV/ffprobe 常见键名）
+        for k, v in tags.items():
+            if isinstance(k, str) and k.lower() == "bps":
+                br = _parse_positive_bitrate(v)
+                if br:
+                    return br
+        for k, v in tags.items():
+            if isinstance(k, str) and k.lower().startswith("bps-"):
+                br = _parse_positive_bitrate(v)
+                if br:
+                    return br
+    if allow_format_fallback and isinstance(format_data, dict):
+        br = _parse_positive_bitrate(format_data.get("bit_rate"))
+        if br:
+            return br
+    return None
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _select_default_index(typed_streams: List[Dict[str, Any]], require_one: bool) -> int:
+    """为同类型流选出唯一一条 default 轨索引（无匹配返回 -1）。
+
+    规则：
+    1. 优先选第一条 disposition.default 为真的流（多条均标 default 时去重保留第一条）；
+    2. 若没有任何流标 default=True：
+       - video / audio (require_one=True)：回退选第一条（主轨，index 0）；
+       - subtitle (require_one=False)：若源数据未提供任何 disposition.default 字段，选第一条；
+         若源数据显式全标 default=0，则全为 False（返回 -1）。
+    """
+    if not typed_streams:
+        return -1
+    has_explicit_default_field = False
+    for idx, s in enumerate(typed_streams):
+        disp = s.get("disposition")
+        if isinstance(disp, dict) and "default" in disp:
+            has_explicit_default_field = True
+            if _is_truthy_flag(disp.get("default")):
+                return idx
+    if require_one or not has_explicit_default_field:
+        return 0
+    return -1
 
 
 class NfoStatus(str, Enum):
@@ -175,8 +299,13 @@ def analyze_nfo(nfo_path: Optional[Path]) -> NfoDetail:
         )
     
     # 1. 文件不存在
-    if nfo_path is None or not nfo_path.exists():
+    if nfo_path is None:
         return _make(NfoStatus.MISSING)
+    try:
+        if not nfo_path.exists():
+            return _make(NfoStatus.MISSING)
+    except OSError as e:
+        return _make(NfoStatus.MISSING, parse_error=f"无法访问文件: {e}")
     
     # 2. 读取原始 XML
     try:
@@ -246,8 +375,8 @@ def find_nfo_for_strm(strm_path: Path) -> Optional[Path]:
         for f in strm_path.parent.iterdir():
             if f.suffix.lower() == ".nfo" and f.name.lower() not in excluded:
                 return f
-    except PermissionError:
-        pass
+    except OSError as e:
+        logger.warning(f"扫描 NFO 目录失败 {strm_path.parent}: {e}")
     
     return None
 
@@ -259,208 +388,263 @@ def inject_mediainfo(nfo_path: Path, probe_data: Dict[str, Any], force: bool = F
     Returns:
         dict with keys: success (bool), message (str), status_before, status_after
     """
-    # 先分析当前状态
-    detail_before = analyze_nfo(nfo_path)
-    status_before = detail_before.status
-    
-    # 非强制模式：已是 HEALTHY 则跳过
-    if not force and status_before == NfoStatus.HEALTHY:
-        return {
-            "success": False,
-            "skipped": True,
-            "message": f"NFO 已是健康状态，跳过（使用强制覆盖可重新注入）",
-            "status_before": status_before,
-            "status_after": status_before,
-        }
-    
-    # 如果 NFO 完全不存在，无法注入
-    if not nfo_path.exists():
-        return {
-            "success": False,
-            "skipped": False,
-            "message": "NFO 文件不存在，无法注入",
-            "status_before": status_before,
-            "status_after": status_before,
-        }
-    
-    try:
-        # 解析现有 NFO
-        tree = ET.parse(nfo_path)
-        root = tree.getroot()
+    path_lock = _get_nfo_lock(nfo_path)
+    with path_lock.lock:
+        # 先分析当前状态
+        detail_before = analyze_nfo(nfo_path)
+        status_before = detail_before.status
         
-        # 定位或创建 <fileinfo>
-        fileinfo = root.find("fileinfo")
-        if fileinfo is None:
-            fileinfo = ET.SubElement(root, "fileinfo")
-        
-        # 移除所有旧的 <streamdetails>
-        for sd in fileinfo.findall("streamdetails"):
-            fileinfo.remove(sd)
-        
-        streamdetails = ET.SubElement(fileinfo, "streamdetails")
-        
-        has_video = False
-        streams = probe_data.get("streams", [])
-        
-        for stream in streams:
-            codec_type = stream.get("codec_type")
-            
-            if codec_type == "video":
-                v = ET.SubElement(streamdetails, "video")
-                _set_text(v, "codec", stream.get("codec_name"))
-                _set_text(v, "micodec", stream.get("codec_name"))
-                _set_text(v, "bitrate", stream.get("bit_rate"))
-                _set_text(v, "width", str(stream["width"]) if stream.get("width") is not None else None)
-                _set_text(v, "height", str(stream["height"]) if stream.get("height") is not None else None)
-                _set_text(v, "aspect", stream.get("display_aspect_ratio"))
-                _set_text(v, "aspectratio", stream.get("display_aspect_ratio"))
-                _set_text(v, "framerate", stream.get("r_frame_rate"))
-                _set_text(v, "language", stream.get("tags", {}).get("language", "und"))
-                ET.SubElement(v, "scantype").text = "progressive"
-                ET.SubElement(v, "default").text = "True"
-                ET.SubElement(v, "forced").text = "False"
-                
-                # 时长：优先用 stream.duration，其次 format.duration
-                duration_raw = stream.get("duration") or probe_data.get("format", {}).get("duration")
-                if duration_raw:
-                    try:
-                        dur_sec = int(float(duration_raw))
-                        ET.SubElement(v, "duration").text = str(dur_sec)
-                        ET.SubElement(v, "durationinseconds").text = str(dur_sec)
-                    except (ValueError, TypeError):
-                        pass
-                
-                has_video = True
-            
-            elif codec_type == "audio":
-                a = ET.SubElement(streamdetails, "audio")
-                _set_text(a, "codec", stream.get("codec_name"))
-                _set_text(a, "micodec", stream.get("codec_name"))
-                _set_text(a, "bitrate", stream.get("bit_rate"))
-                _set_text(a, "language", stream.get("tags", {}).get("language", "und"))
-                _set_text(a, "channels", str(stream["channels"]) if stream.get("channels") is not None else None)
-                _set_text(a, "samplingrate", stream.get("sample_rate"))
-                ET.SubElement(a, "default").text = "True"
-                ET.SubElement(a, "forced").text = "False"
-            
-            elif codec_type == "subtitle":
-                s = ET.SubElement(streamdetails, "subtitle")
-                _set_text(s, "codec", stream.get("codec_name"))
-                _set_text(s, "language", stream.get("tags", {}).get("language", "und"))
-        
-        if not has_video:
+        # 非强制模式：已是 HEALTHY 则跳过
+        if not force and status_before == NfoStatus.HEALTHY:
             return {
                 "success": False,
-                "skipped": False,
-                "message": "FFprobe 数据中未找到视频流，未写入 NFO",
+                "skipped": True,
+                "message": f"NFO 已是健康状态，跳过（使用强制覆盖可重新注入）",
                 "status_before": status_before,
                 "status_after": status_before,
             }
         
-        # 保存 XML（UTF-8 + XML 声明）
-        _indent_xml(root)
-        tree.write(nfo_path, encoding="utf-8", xml_declaration=True)
+        # 如果 NFO 完全不存在，无法注入
+        try:
+            exists = nfo_path.exists()
+        except OSError as e:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": f"无法访问 NFO 文件: {e}",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
+        if not exists:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": "NFO 文件不存在，无法注入",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
         
-        # 验证写入后状态
-        detail_after = analyze_nfo(nfo_path)
+        try:
+            # 解析现有 NFO
+            tree = ET.parse(nfo_path)
+            root = tree.getroot()
+            
+            # 定位或创建 <fileinfo>
+            fileinfo = root.find("fileinfo")
+            if fileinfo is None:
+                fileinfo = ET.SubElement(root, "fileinfo")
+            
+            # 移除所有旧的 <streamdetails>
+            for sd in fileinfo.findall("streamdetails"):
+                fileinfo.remove(sd)
+            
+            streamdetails = ET.SubElement(fileinfo, "streamdetails")
+            
+            has_video = False
+            streams = probe_data.get("streams", [])
+            format_data = probe_data.get("format", {}) or {}
+
+            video_streams = [s for s in streams if s.get("codec_type") == "video"]
+            audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+            sub_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+
+            default_video_idx = _select_default_index(video_streams, require_one=True)
+            default_audio_idx = _select_default_index(audio_streams, require_one=True)
+            default_sub_idx = _select_default_index(sub_streams, require_one=False)
+
+            v_idx = 0
+            a_idx = 0
+            s_idx = 0
+            
+            for stream in streams:
+                codec_type = stream.get("codec_type")
+                disp = stream.get("disposition") if isinstance(stream.get("disposition"), dict) else {}
+                forced_text = "True" if _is_truthy_flag(disp.get("forced")) else "False"
+                
+                if codec_type == "video":
+                    v = ET.SubElement(streamdetails, "video")
+                    _set_text(v, "codec", stream.get("codec_name"))
+                    _set_text(v, "micodec", stream.get("codec_name"))
+                    _set_text(v, "bitrate", _extract_bitrate(stream, format_data, allow_format_fallback=True))
+                    _set_text(v, "width", str(stream["width"]) if stream.get("width") is not None else None)
+                    _set_text(v, "height", str(stream["height"]) if stream.get("height") is not None else None)
+                    _set_text(v, "aspect", stream.get("display_aspect_ratio"))
+                    _set_text(v, "aspectratio", stream.get("display_aspect_ratio"))
+                    _set_text(v, "framerate", stream.get("r_frame_rate"))
+                    _set_text(v, "language", (stream.get("tags") or {}).get("language", "und"))
+                    ET.SubElement(v, "scantype").text = "progressive"
+                    ET.SubElement(v, "default").text = "True" if v_idx == default_video_idx else "False"
+                    ET.SubElement(v, "forced").text = forced_text
+                    
+                    # 时长：优先用 stream.duration，其次 format.duration
+                    duration_raw = stream.get("duration") or format_data.get("duration")
+                    if duration_raw:
+                        try:
+                            dur_sec = int(float(duration_raw))
+                            ET.SubElement(v, "duration").text = str(dur_sec)
+                            ET.SubElement(v, "durationinseconds").text = str(dur_sec)
+                        except (ValueError, TypeError):
+                            pass
+                    
+                    v_idx += 1
+                    has_video = True
+                
+                elif codec_type == "audio":
+                    a = ET.SubElement(streamdetails, "audio")
+                    _set_text(a, "codec", stream.get("codec_name"))
+                    _set_text(a, "micodec", stream.get("codec_name"))
+                    _set_text(a, "bitrate", _extract_bitrate(stream))
+                    _set_text(a, "language", (stream.get("tags") or {}).get("language", "und"))
+                    _set_text(a, "channels", str(stream["channels"]) if stream.get("channels") is not None else None)
+                    _set_text(a, "samplingrate", stream.get("sample_rate"))
+                    ET.SubElement(a, "default").text = "True" if a_idx == default_audio_idx else "False"
+                    ET.SubElement(a, "forced").text = forced_text
+                    a_idx += 1
+                
+                elif codec_type == "subtitle":
+                    s = ET.SubElement(streamdetails, "subtitle")
+                    _set_text(s, "codec", stream.get("codec_name"))
+                    _set_text(s, "language", (stream.get("tags") or {}).get("language", "und"))
+                    ET.SubElement(s, "default").text = "True" if s_idx == default_sub_idx else "False"
+                    ET.SubElement(s, "forced").text = forced_text
+                    s_idx += 1
+            
+            if not has_video:
+                return {
+                    "success": False,
+                    "skipped": False,
+                    "message": "FFprobe 数据中未找到视频流，未写入 NFO",
+                    "status_before": status_before,
+                    "status_after": status_before,
+                }
+            
+            # 原子保存 XML（UTF-8 + XML 声明）
+            _indent_xml(root)
+            _atomic_write_xml(tree, nfo_path)
+            
+            # 验证写入后状态（写已成功落盘，若重读发生瞬时 I/O 抖动不反悔为失败）
+            detail_after = analyze_nfo(nfo_path)
+            status_after = detail_after.status
+            if status_after == NfoStatus.MISSING and detail_after.parse_error:
+                logger.warning(f"NFO 写入后重读异常（文件已写入）{nfo_path}: {detail_after.parse_error}")
+            
+            return {
+                "success": True,
+                "skipped": False,
+                "message": f"注入成功（{status_before} → {status_after}）",
+                "status_before": status_before,
+                "status_after": status_after,
+            }
         
-        return {
-            "success": True,
-            "skipped": False,
-            "message": f"注入成功（{status_before} → {detail_after.status}）",
-            "status_before": status_before,
-            "status_after": detail_after.status,
-        }
-    
-    except ET.ParseError as e:
-        return {
-            "success": False,
-            "skipped": False,
-            "message": f"NFO XML 解析失败: {e}",
-            "status_before": status_before,
-            "status_after": status_before,
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "skipped": False,
-            "message": f"注入过程异常: {e}",
-            "status_before": status_before,
-            "status_after": status_before,
-        }
+        except ET.ParseError as e:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": f"NFO XML 解析失败: {e}",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": f"注入过程异常: {e}",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
 
 
 def inject_mock_mediainfo_to_nfo(nfo_path: Path, force: bool = False) -> Dict[str, Any]:
     """
     向 NFO 写入虚拟的 MediaInfo 数据（解决死机文件）
     """
-    detail = analyze_nfo(nfo_path)
-    status_before = detail.status
-    
-    if not force and status_before == NfoStatus.HEALTHY:
-        return {
-            "success": True,
-            "skipped": True,
-            "message": "跳过：已是 HEALTHY 状态（虚拟注入）",
-            "status_before": status_before,
-            "status_after": status_before,
-        }
-    
-    try:
-        tree = ET.parse(nfo_path)
-        root = tree.getroot()
-        fileinfo = root.find("fileinfo")
-        if fileinfo is None:
-            fileinfo = ET.SubElement(root, "fileinfo")
+    path_lock = _get_nfo_lock(nfo_path)
+    with path_lock.lock:
+        detail = analyze_nfo(nfo_path)
+        status_before = detail.status
+        
+        if not force and status_before == NfoStatus.HEALTHY:
+            return {
+                "success": False,
+                "skipped": True,
+                "message": "跳过：已是 HEALTHY 状态（虚拟注入）",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
+
+        try:
+            exists = nfo_path.exists()
+        except OSError as e:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": f"无法访问 NFO 文件: {e}",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
+        if not exists:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": "NFO 文件不存在，无法注入",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
+        
+        try:
+            tree = ET.parse(nfo_path)
+            root = tree.getroot()
+            fileinfo = root.find("fileinfo")
+            if fileinfo is None:
+                fileinfo = ET.SubElement(root, "fileinfo")
+                
+            for sd_node in fileinfo.findall("streamdetails"):
+                fileinfo.remove(sd_node)
+                
+            streamdetails = ET.SubElement(fileinfo, "streamdetails")
             
-        sd_node = fileinfo.find("streamdetails")
-        if sd_node is not None:
-            fileinfo.remove(sd_node)
+            # 写入虚拟的视频信息（1080p, H264）
+            v = ET.SubElement(streamdetails, "video")
+            _set_text(v, "codec", "h264")
+            _set_text(v, "micodec", "h264")
+            _set_text(v, "width", "1920")
+            _set_text(v, "height", "1080")
+            _set_text(v, "aspect", "16:9")
+            _set_text(v, "aspectratio", "16:9")
+            _set_text(v, "framerate", "24")
+            _set_text(v, "language", "und")
+            ET.SubElement(v, "scantype").text = "progressive"
+            ET.SubElement(v, "default").text = "True"
+            ET.SubElement(v, "forced").text = "False"
             
-        streamdetails = ET.SubElement(fileinfo, "streamdetails")
-        
-        # 写入虚拟的视频信息（1080p, H264）
-        v = ET.SubElement(streamdetails, "video")
-        _set_text(v, "codec", "h264")
-        _set_text(v, "micodec", "h264")
-        _set_text(v, "width", "1920")
-        _set_text(v, "height", "1080")
-        _set_text(v, "aspect", "16:9")
-        _set_text(v, "aspectratio", "16:9")
-        _set_text(v, "framerate", "24")
-        _set_text(v, "language", "und")
-        ET.SubElement(v, "scantype").text = "progressive"
-        ET.SubElement(v, "default").text = "True"
-        ET.SubElement(v, "forced").text = "False"
-        
-        # 写入虚拟的音频信息（AAC, 2 Channels）
-        a = ET.SubElement(streamdetails, "audio")
-        _set_text(a, "codec", "aac")
-        _set_text(a, "micodec", "aac")
-        _set_text(a, "language", "eng")
-        _set_text(a, "channels", "2")
-        ET.SubElement(a, "default").text = "True"
-        ET.SubElement(a, "forced").text = "False"
-        
-        _indent_xml(root)
-        tree.write(nfo_path, encoding="utf-8", xml_declaration=True)
-        
-        detail_after = analyze_nfo(nfo_path)
-        return {
-            "success": True,
-            "skipped": False,
-            "message": f"成功注入虚拟数据（{status_before} → {detail_after.status}）",
-            "status_before": status_before,
-            "status_after": detail_after.status,
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "skipped": False,
-            "message": f"写入虚拟数据失败: {e}",
-            "status_before": status_before,
-            "status_after": status_before,
-        }
+            # 写入虚拟的音频信息（AAC, 2 Channels）
+            a = ET.SubElement(streamdetails, "audio")
+            _set_text(a, "codec", "aac")
+            _set_text(a, "micodec", "aac")
+            _set_text(a, "language", "eng")
+            _set_text(a, "channels", "2")
+            ET.SubElement(a, "default").text = "True"
+            ET.SubElement(a, "forced").text = "False"
+            
+            _indent_xml(root)
+            _atomic_write_xml(tree, nfo_path)
+            
+            detail_after = analyze_nfo(nfo_path)
+            return {
+                "success": True,
+                "skipped": False,
+                "message": f"成功注入虚拟数据（{status_before} → {detail_after.status}）",
+                "status_before": status_before,
+                "status_after": detail_after.status,
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "skipped": False,
+                "message": f"写入虚拟数据失败: {e}",
+                "status_before": status_before,
+                "status_after": status_before,
+            }
 
 
 def _set_text(parent: ET.Element, tag: str, value: Optional[str]):
