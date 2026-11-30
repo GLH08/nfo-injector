@@ -12,9 +12,12 @@ venv/
 htmlcov/
 
 # Runtime data
-data/config.json
-data/*.log
+data/
 *.log
+
+# Local backups
+*.bak
+*.bak-*
 
 # Local env (use .env.example as template)
 .env
