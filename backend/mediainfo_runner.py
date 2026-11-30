@@ -174,6 +174,66 @@ def _mi_to_ffprobe_dict(mi_json: str) -> dict:
     return {"streams": streams, "format": fmt}
 
 
+def _computed_total_bitrate(file_size: Optional[int], duration) -> Optional[int]:
+    """总码率 = 文件大小×8÷时长（与 ffprobe 的 format bit_rate 同算法）。
+
+    文件大小或时长缺失/无效时返回 None（不虚构）。
+    """
+    if not file_size or file_size <= 0:
+        return None
+    try:
+        dur = float(duration)
+    except (TypeError, ValueError):
+        return None
+    if dur <= 0:
+        return None
+    total = int(round(file_size * 8 / dur))
+    return total if total > 0 else None
+
+
+def _apply_computed_bitrates(data: dict, file_size: Optional[int], source: str,
+                             log: Callable[[str], None]) -> dict:
+    """按计算码率修正转换结果的 format/视频流码率。
+
+    mediainfo 对截断样本（头/尾 50MB）报的视频码率是「样本比特数÷片长」的估算，
+    偏低 1–2 个数量级，不可采信；stitch 的 moov 实测值可信但仍以计算值为准。
+    口径：总码率 = 文件大小×8÷时长；视频码率 = 总码率 − 音轨码率之和
+    （音轨沿用 mediainfo 实测值，缺失的音轨按 0 计）。计算值须为正才写视频码率；
+    非正时样本路径丢弃估算值、stitch 路径保留其实测值。
+    文件大小或时长缺失时不修正，回退 mediainfo 原值。
+    """
+    fmt = data.get("format") or {}
+    total = _computed_total_bitrate(file_size, fmt.get("duration"))
+    if total is None:
+        return data
+    streams = data.get("streams") or []
+    audio_sum = 0
+    for s in streams:
+        if s.get("codec_type") == "audio":
+            br = _parse_bitrate(s.get("bit_rate"))
+            if br:
+                audio_sum += int(br)
+    video_calc = total - audio_sum
+    fmt["bit_rate"] = str(total)
+    data["format"] = fmt
+    for s in streams:
+        if s.get("codec_type") != "video":
+            continue
+        old = _parse_bitrate(s.get("bit_rate"))
+        if video_calc > 0:
+            if old and not (0.8 * video_calc <= int(old) <= 1.25 * video_calc):
+                log(f"   码率修正({source}): 视频 {old} → 计算值 {video_calc}"
+                    f"（总 {total} − 音轨 {audio_sum}）")
+            s["bit_rate"] = str(video_calc)
+        elif source == "stitch":
+            log(f"   码率计算值非正({video_calc})，保留 stitch 实测视频码率 {old}")
+        elif old:
+            log(f"   码率计算值非正({video_calc})，丢弃{source}样本估算视频码率 {old}")
+            s.pop("bit_rate", None)
+        break  # 只处理第一条视频流
+    return data
+
+
 def _classify_http_status(status_code: int) -> Tuple[str, str]:
     if status_code == 403:
         return "forbidden", f"HTTP {status_code} Forbidden"
@@ -535,6 +595,7 @@ def probe(url: str, timeout: int, stop_event: Optional[threading.Event],
         mi = _run_mediainfo(tmp_path)
         if mi and _has_video(mi):
             data = _mi_to_ffprobe_dict(json.dumps(mi))
+            data = _apply_computed_bitrates(data, _content_length(url), "head", log)
             log("   ✓ mediainfo 解析成功(头50MB)")
             return ProbeResult(success=True, data=data, tried_path=safe_url, tried_extension=None,
                                error=None, error_type=None, raw_stderr=None)
@@ -560,6 +621,7 @@ def probe(url: str, timeout: int, stop_event: Optional[threading.Event],
                     mi = None
                 if mi and _has_video(mi):
                     data = _mi_to_ffprobe_dict(json.dumps(mi))
+                    data = _apply_computed_bitrates(data, cl, "tail", log)
                     log("   ✓ mediainfo 解析成功(尾50MB)")
                     return ProbeResult(success=True, data=data, tried_path=safe_url, tried_extension=None,
                                        error=None, error_type=None, raw_stderr=None)
@@ -573,6 +635,7 @@ def probe(url: str, timeout: int, stop_event: Optional[threading.Event],
                                    error="cancelled", error_type="cancelled", raw_stderr=None)
             if mi:
                 data = _mi_to_ffprobe_dict(json.dumps(mi))
+                data = _apply_computed_bitrates(data, cl, "stitch", log)
                 return ProbeResult(success=True, data=data, tried_path=safe_url, tried_extension=None,
                                    error=None, error_type=None, raw_stderr=None)
         return ProbeResult(success=False, data=None, tried_path=safe_url, tried_extension=None,
