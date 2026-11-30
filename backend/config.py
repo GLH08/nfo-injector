@@ -6,13 +6,21 @@
 """
 
 import json
+import logging
 import os
+import tempfile
 import uuid
 from pathlib import Path, PurePath, PurePosixPath
 from typing import List, Optional, Tuple
-from pydantic import BaseModel, Field
+from urllib.parse import urlsplit
+from pydantic import BaseModel, Field, field_validator
+
+logger = logging.getLogger("nfo-injector")
 
 CONFIG_FILE = Path("/app/data/config.json")
+
+_ALLOWED_PROXY_SCHEMES = {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+_ALLOWED_MEDIA_URL_SCHEMES = {"http", "https"}
 
 
 class Library(BaseModel):
@@ -24,6 +32,19 @@ class Library(BaseModel):
     media_path: str = Field(default="", description="媒体目录绝对路径（容器内）")
     enabled: bool = Field(default=True, description="是否启用")
     media_url_root: str = Field(default="", description="OpenList HTTP 根（如 https://openlist.novaw.de/d/115/Media）；空则走 ffprobe")
+
+    @field_validator("media_url_root")
+    @classmethod
+    def _validate_media_url_root(cls, v: str) -> str:
+        val = (v or "").strip()
+        if not val:
+            return ""
+        if any(ch in val for ch in ("\r", "\n", "\x00")):
+            raise ValueError("media_url_root 不能包含控制字符")
+        parts = urlsplit(val)
+        if parts.scheme.lower() not in _ALLOWED_MEDIA_URL_SCHEMES or not parts.hostname:
+            raise ValueError("media_url_root 必须是以 http:// 或 https:// 开头的有效 URL")
+        return val
 
 
 class AppConfig(BaseModel):
@@ -40,6 +61,7 @@ class AppConfig(BaseModel):
     max_retries: int = Field(default=3, ge=1, le=10, description="单文件最大重试次数")
     retry_delay: float = Field(default=2.0, ge=0.5, le=30.0, description="超时重试等待秒数")
     forbidden_retry_delay: float = Field(default=5.0, ge=1.0, le=60.0, description="403 重试等待秒数")
+    cdn_proxy: str = Field(default="", description="115 CDN 的 HTTP 代理，如 socks5h://warp:1080；空则直连")
 
     scan_cache_ttl: float = Field(default=600, ge=0, description="扫描缓存有效期（秒），0 表示不缓存")
 
@@ -47,6 +69,21 @@ class AppConfig(BaseModel):
         default=["trailers", "extrafanart", "behind the scenes", "featurettes"],
         description="扫描时忽略的目录名（不区分大小写）"
     )
+
+    @field_validator("cdn_proxy")
+    @classmethod
+    def _validate_cdn_proxy(cls, v: str) -> str:
+        val = (v or "").strip()
+        if not val:
+            return ""
+        if any(ch.isspace() or ch == "\x00" for ch in val):
+            raise ValueError("cdn_proxy 不能包含空白或控制字符")
+        parts = urlsplit(val)
+        if parts.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parts.hostname:
+            raise ValueError(
+                "cdn_proxy 格式无效，须为 http(s):// 或 socks4(a)/socks5(h):// 开头的有效代理地址"
+            )
+        return val
 
 
 _config_cache: Optional[AppConfig] = None
@@ -63,17 +100,37 @@ def load_config() -> AppConfig:
             _config_cache = AppConfig(**data)
             return _config_cache
         except Exception as e:
-            print(f"[CONFIG] Failed to load config.json: {e}, using defaults")
+            logger.error(f"[CONFIG] Failed to load config.json: {e}, using defaults")
     _config_cache = _seed_from_env()
     return _config_cache
 
 
 def save_config(config: AppConfig) -> None:
-    """持久化配置到 config.json"""
+    """原子持久化配置到 config.json"""
     global _config_cache
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(config.model_dump(), f, indent=2, ensure_ascii=False)
+    payload = json.dumps(config.model_dump(), indent=2, ensure_ascii=False)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(CONFIG_FILE.parent),
+            prefix=f".{CONFIG_FILE.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(payload)
+            f.flush()
+        os.replace(tmp_path, CONFIG_FILE)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
     _config_cache = config
 
 
@@ -162,7 +219,7 @@ def resolve_media_path(abs_strm_path: Path, config: AppConfig) -> Optional[Path]
 def split_lib_path(path: str, config: AppConfig) -> Tuple[Library, Path]:
     """
     path: "<lib_id>" 或 "<lib_id>/<库内相对路径>"
-    返回 (library, abs_strm_path). 未知库或越权（含 ..）抛 ValueError.
+    返回 (library, abs_strm_path). 未知库或越权（含 .. 或绝对路径注入）抛 ValueError.
     """
     raw = path.strip("/")
     parts = raw.split("/", 1)
@@ -171,7 +228,12 @@ def split_lib_path(path: str, config: AppConfig) -> Tuple[Library, Path]:
     lib = get_library(config, lib_id)
     if lib is None:
         raise ValueError(f"未知库 id: {lib_id}")
-    if ".." in PurePath(rel).parts:
+    if "\x00" in rel or rel.startswith("/") or PurePath(rel).is_absolute() or ".." in PurePath(rel).parts:
         raise ValueError(f"非法路径: {path}")
-    abs_path = Path(lib.strm_path) / rel if rel else Path(lib.strm_path)
+    lib_root = Path(lib.strm_path)
+    abs_path = lib_root / rel if rel else lib_root
+    try:
+        abs_path.relative_to(lib_root)
+    except ValueError:
+        raise ValueError(f"非法路径: {path}")
     return lib, abs_path

@@ -34,7 +34,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Back
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from backend.config import (
     AppConfig, Library, get_config, load_config, save_config,
@@ -90,6 +90,7 @@ class ConfigUpdate(BaseModel):
     forbidden_retry_delay: Optional[float] = None
     scan_cache_ttl: Optional[float] = None
     exclude_dirs: Optional[List[str]] = None
+    cdn_proxy: Optional[str] = None
 
 
 # ─── 配置 API ──────────────────────────────────────────────────
@@ -108,7 +109,10 @@ async def update_config(update: ConfigUpdate):
     for key, value in update.model_dump(exclude_none=True).items():
         data[key] = value
 
-    new_config = AppConfig(**data)
+    try:
+        new_config = AppConfig(**data)
+    except ValidationError as e:
+        raise HTTPException(422, detail=str(e))
     save_config(new_config)
     return new_config.model_dump()
 
@@ -252,6 +256,13 @@ async def refresh_media_index(path: str = ""):
         "error": None,
     }
     async with _refresh_lock:
+        if len(_refresh_jobs) >= 200:
+            done_ids = [
+                jid for jid, j in _refresh_jobs.items()
+                if j.get("status") in ("completed", "failed")
+            ]
+            for jid in done_ids[: len(done_ids) - 100] if len(done_ids) > 100 else []:
+                _refresh_jobs.pop(jid, None)
         _refresh_jobs[job_id] = job
 
     def _run():
@@ -294,10 +305,10 @@ async def get_media_index(path: str = ""):
     config = get_config()
     media_index.load()
     if not path:
-        return {lib.id: len(media_index._data.get(lib.id, {})) for lib in config.libraries}
+        return {lib.id: media_index.count(lib.id) for lib in config.libraries}
     parts = path.split("/", 1)
     lib_id = parts[0]
-    return {"count": len(media_index._data.get(lib_id, {}))}
+    return {"count": media_index.count(lib_id)}
 
 
 @app.get("/api/issues")
@@ -331,8 +342,8 @@ async def find_issues(path: str = ""):
                             "status_label": detail.status_label,
                             "status_color": detail.status_color,
                         })
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"遍历问题文件目录失败 {current_path}: {e}")
 
     if target_dir.is_dir():
         await asyncio.get_event_loop().run_in_executor(
