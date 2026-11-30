@@ -70,14 +70,14 @@ def _make_requests_mock(full_file: bytes):
             return None, None
         return int(m.group(1)), int(m.group(2))
 
-    def fake_get(url, headers=None, timeout=None, stream=False, allow_redirects=True):
+    def fake_get(url, headers=None, timeout=None, stream=False, allow_redirects=True, proxies=None):
         headers = headers or {}
         a, b = _parse_range(headers)
         if a is None:
             return _FakeResp(full_file)
         return _FakeResp(full_file[a:b + 1])
 
-    def fake_head(url, timeout=None, allow_redirects=True):
+    def fake_head(url, timeout=None, allow_redirects=True, proxies=None):
         r = _FakeResp(b"")
         r.headers = {"Content-Length": str(len(full_file)),
                      "Content-Type": "application/octet-stream"}

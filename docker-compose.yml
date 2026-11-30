@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: nfo-injector
     ports:
-      - "18880:18880"
+      - "127.0.0.1:18880:18880"
     volumes:
       # Single parent mount covering all STRM + Media sources.
       # FUSE（CloudDrive2 等）是 /apps 下的子挂载；仅 privileged 不够，
@@ -21,6 +21,20 @@ services:
     environment:
       # Only for seeding initial library when config.json doesn't exist
       - STRM_ROOT=/apps/moviepilot/115strm/Emby
-      - MEDIA_ROOT=/apps/clouddrive2/CloudDrive/115open/Media
+      - MEDIA_ROOT=/apps/clouddrive2/mnt/CloudDrive/115open/Media
       - TZ=Asia/Shanghai
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/18880'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - net-media
+      - net-ai
+networks:
+  net-media:
+    external: true
+  net-ai:
+    external: true

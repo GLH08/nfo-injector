@@ -253,6 +253,11 @@
             <input type="text" id="cfgExtensions" placeholder=".mp4,.mkv,.ts" />
           </div>
           <div class="form-group">
+            <label>CDN 代理</label>
+            <input type="text" id="cfgCdnProxy" placeholder="socks5h://warp:1080" />
+            <span class="form-hint">115 CDN 下载走这个代理。本机直连会卡住，留空则直连。例：socks5h://warp:1080</span>
+          </div>
+          <div class="form-group">
             <label>扫描缓存有效期(秒)</label>
             <input type="number" id="cfgScanCacheTtl" min="0" max="86400" step="60" />
             <span class="form-hint">目录徽章与注入复用的扫描缓存有效期；0=不缓存。建议 600（10分钟）</span>

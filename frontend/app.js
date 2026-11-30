@@ -1167,6 +1167,7 @@ async function openConfigModal() {
     $('cfgForbiddenDelay').value = config.forbidden_retry_delay || 5;
     $('cfgExtensions').value = (config.guess_extensions || []).join(',');
     $('cfgScanCacheTtl').value = config.scan_cache_ttl ?? 600;
+    $('cfgCdnProxy').value = config.cdn_proxy || '';
     // exclude_dirs 不在 UI 暴露：后端 PUT 时省略该字段即保留既有默认值
 
     renderLibrariesList(config.libraries || []);
@@ -1187,6 +1188,7 @@ async function saveConfig() {
     forbidden_retry_delay: parseFloat($('cfgForbiddenDelay').value),
     guess_extensions: $('cfgExtensions').value.split(',').map(s => s.trim()).filter(Boolean),
     scan_cache_ttl: parseFloat($('cfgScanCacheTtl').value),
+    cdn_proxy: $('cfgCdnProxy').value.trim(),
     // exclude_dirs 故意省略：后端保留既有默认值（不在 UI 暴露）
   };
   try {
