@@ -1,10 +1,13 @@
 import subprocess
 import json
+import logging
 import time
 import threading
 from pathlib import Path
 from typing import List, Optional, Callable
 from pydantic import BaseModel
+
+logger = logging.getLogger("nfo-injector")
 
 
 class ProbeResult(BaseModel):
@@ -21,8 +24,19 @@ def _kill_proc(proc: subprocess.Popen):
     try:
         if proc.poll() is None:
             proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
     except Exception:
         pass
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
 
 def _run_ffprobe_one(
@@ -36,7 +50,7 @@ def _run_ffprobe_one(
         
     cmd = [
         "ffprobe",
-        "-v", "quiet",
+        "-v", "error",
         "-print_format", "json",
         "-show_streams",
         "-show_format",
@@ -109,22 +123,27 @@ def run_ffprobe_sync(
     target_path = None
     parent = base_path.parent
     base_name = base_path.name
+    ext_lower = {e.lower() for e in extensions}
+    fs_error: Optional[Exception] = None
     
     for ext in extensions:
         if stop_event and stop_event.is_set():
             return ProbeResult(success=False, data=None, tried_path=None, tried_extension=None, error="cancelled", error_type="cancelled", raw_stderr=None)
-        p = base_path.with_suffix(ext)
+        # 用字符串拼接而非 with_suffix，防止文件名含点号（如 Movie.2024.1080p）被截断
+        p = parent / f"{base_name}{ext}"
         try:
             if p.exists():
                 target_path = p
                 break
-        except Exception:
-            pass
+        except OSError as e:
+            if not isinstance(e, FileNotFoundError):
+                fs_error = e
+                logger.warning(f"探测媒体文件 stat 失败 {p}: {e}")
 
     if target_path is None:
         try:
             if parent.exists() and parent.is_dir():
-                candidates = [f for f in parent.iterdir() if f.is_file() and f.suffix.lower() in extensions]
+                candidates = [f for f in parent.iterdir() if f.is_file() and f.suffix.lower() in ext_lower]
                 if len(candidates) == 1:
                     target_path = candidates[0]
                 elif len(candidates) > 1:
@@ -136,10 +155,20 @@ def run_ffprobe_sync(
                         if n_c.startswith(n_base) or n_base.startswith(n_c):
                             target_path = c
                             break
-        except Exception:
-            pass
+        except OSError as e:
+            if not isinstance(e, FileNotFoundError):
+                fs_error = e
+                logger.warning(f"列媒体目录失败 {parent}: {e}")
 
     if target_path is None:
+        if fs_error is not None:
+            log(f"  ✗ 媒体目录访问异常（非文件缺失）: {fs_error}")
+            return ProbeResult(
+                success=False, data=None,
+                tried_path=str(base_path), tried_extension=None,
+                error=f"媒体目录 I/O 异常: {fs_error}",
+                error_type="error", raw_stderr=None
+            )
         log(f"  ✗ 未找到对应媒体文件: {base_name}")
         return ProbeResult(
             success=False, data=None,
