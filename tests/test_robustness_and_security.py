@@ -136,7 +136,7 @@ def test_task_directory_scope_with_cache_only_touches_direct_children(tmp_path):
     assert task.progress.success == 1
     assert task.progress.failed == 0
     # 直接子文件 top.nfo 被注入，深层 Child/deep.nfo 未被触碰
-    assert analyze_nfo(root / "Dir" / "top.nfo").status == NfoStatus.PARTIAL
+    assert analyze_nfo(root / "Dir" / "top.nfo").status == NfoStatus.HEALTHY
     assert analyze_nfo(root / "Dir" / "Child" / "deep.nfo").status == NfoStatus.EMPTY
 
 

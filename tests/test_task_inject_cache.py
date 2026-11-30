@@ -93,12 +93,10 @@ def test_run_task_refreshes_cache_after_mock_inject(tmp_path):
     )
     import asyncio
     asyncio.run(task_manager.run_task(task, config.get_config()))
-    # 注入成功后 _refresh_cache_after_inject 应翻新缓存条目（EMPTY → 注入后状态）。
-    # 注：inject_mock_mediainfo_to_nfo 未写 <duration>，故注入后为 PARTIAL 而非 HEALTHY
-    # （_check_video_completeness 要求 duration）。本例验证翻新机制生效：状态已从
-    # EMPTY 翻为注入后的实际值 PARTIAL。若日后 mock 注入补齐 duration，应同步改回 HEALTHY。
-    assert fb._FILE_CACHE[key].status == NfoStatus.PARTIAL
-    assert fb._FILE_CACHE[key].detail.status == NfoStatus.PARTIAL
+    # 注入成功后 _refresh_cache_after_inject 应翻新缓存条目（EMPTY → HEALTHY）。
+    # inject_mock_mediainfo_to_nfo 已补齐 <duration>/<durationinseconds>，故注入后为 HEALTHY。
+    assert fb._FILE_CACHE[key].status == NfoStatus.HEALTHY
+    assert fb._FILE_CACHE[key].detail.status == NfoStatus.HEALTHY
 
 
 def test_run_task_single_file_scope_bypasses_cache(tmp_path):
@@ -131,7 +129,7 @@ def test_run_task_single_file_scope_bypasses_cache(tmp_path):
     # 注入后翻新缓存条目
     from backend.nfo_handler import NfoStatus
     assert new_key in fb._FILE_CACHE
-    assert fb._FILE_CACHE[new_key].status == NfoStatus.PARTIAL
+    assert fb._FILE_CACHE[new_key].status == NfoStatus.HEALTHY
 
 
 def test_run_task_recursive_scope_includes_new_files(tmp_path):

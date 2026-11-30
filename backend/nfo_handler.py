@@ -616,6 +616,8 @@ def inject_mock_mediainfo_to_nfo(nfo_path: Path, force: bool = False) -> Dict[st
             ET.SubElement(v, "scantype").text = "progressive"
             ET.SubElement(v, "default").text = "True"
             ET.SubElement(v, "forced").text = "False"
+            ET.SubElement(v, "duration").text = "3600"
+            ET.SubElement(v, "durationinseconds").text = "3600"
             
             # 写入虚拟的音频信息（AAC, 2 Channels）
             a = ET.SubElement(streamdetails, "audio")

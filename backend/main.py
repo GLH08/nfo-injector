@@ -38,7 +38,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from backend.config import (
     AppConfig, Library, get_config, load_config, save_config,
-    resolve_library, split_lib_path,
+    resolve_library, split_lib_path, mask_proxy_url,
 )
 from backend.nfo_handler import (
     NfoStatus, analyze_nfo, find_nfo_for_strm,
@@ -95,26 +95,47 @@ class ConfigUpdate(BaseModel):
 
 # ─── 配置 API ──────────────────────────────────────────────────
 
+def _config_to_api_dict(cfg: AppConfig) -> dict:
+    """序列化配置到 API 响应：仅在此边界对 cdn_proxy 脱敏。"""
+    data = cfg.model_dump()
+    data["cdn_proxy"] = mask_proxy_url(data.get("cdn_proxy", ""))
+    return data
+
+
+def _format_config_validation_error(e: ValidationError) -> str:
+    """构造不含原始 input 值的校验错误信息，避免 cdn_proxy 凭据泄漏到异常/日志。"""
+    parts = []
+    for err in e.errors():
+        loc = ".".join(str(x) for x in err.get("loc", ()))
+        msg = err.get("msg", "参数校验失败")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts) or "配置参数校验失败"
+
+
 @app.get("/api/config")
 async def get_config_api():
     config = get_config()
-    return config.model_dump()
+    return _config_to_api_dict(config)
 
 
 @app.put("/api/config")
 async def update_config(update: ConfigUpdate):
     config = get_config()
     data = config.model_dump()
+    masked_current_proxy = mask_proxy_url(config.cdn_proxy)
 
     for key, value in update.model_dump(exclude_none=True).items():
+        if key == "cdn_proxy":
+            if value.strip() == masked_current_proxy or "***" in value:
+                continue
         data[key] = value
 
     try:
         new_config = AppConfig(**data)
     except ValidationError as e:
-        raise HTTPException(422, detail=str(e))
+        raise HTTPException(422, detail=_format_config_validation_error(e))
     save_config(new_config)
-    return new_config.model_dump()
+    return _config_to_api_dict(new_config)
 
 
 # ─── 文件浏览 API ──────────────────────────────────────────────
@@ -323,6 +344,14 @@ async def find_issues(path: str = ""):
     lib_strm_path = Path(lib.strm_path)
     lib_id = lib.id
     issues = []
+    traversal_errors = []
+
+    def _to_api_path(p: Path) -> str:
+        try:
+            rel = p.relative_to(lib_strm_path).as_posix()
+            return lib_id if rel == "." else f"{lib_id}/{rel}"
+        except Exception:
+            return str(p)
 
     def _find_issues_recursive(current_path: Path):
         try:
@@ -344,13 +373,17 @@ async def find_issues(path: str = ""):
                         })
         except Exception as e:
             logger.warning(f"遍历问题文件目录失败 {current_path}: {e}")
+            traversal_errors.append({
+                "path": _to_api_path(current_path),
+                "error": str(e),
+            })
 
     if target_dir.is_dir():
         await asyncio.get_event_loop().run_in_executor(
             None, _find_issues_recursive, target_dir
         )
 
-    return {"path": path, "issues": issues}
+    return {"path": path, "issues": issues, "traversal_errors": traversal_errors}
 
 
 # ─── NFO 详情 API ─────────────────────────────────────────────
@@ -433,7 +466,7 @@ async def probe_only(path: str):
 async def create_inject_task(req: InjectRequest, background_tasks: BackgroundTasks):
     config = get_config()
 
-    task = task_manager.create_task(
+    task, created = task_manager.get_or_create_task(
         relative_path=req.path,
         scope=req.scope,
         force=req.force,
@@ -443,9 +476,10 @@ async def create_inject_task(req: InjectRequest, background_tasks: BackgroundTas
         use_mock=req.use_mock,
     )
 
-    background_tasks.add_task(task_manager.run_task, task, config)
+    if created:
+        background_tasks.add_task(task_manager.run_task, task, config)
 
-    return {"task_id": task.task_id, "status": task.status}
+    return {"task_id": task.task_id, "status": task.status, "deduplicated": not created}
 
 
 @app.get("/api/tasks")
@@ -504,7 +538,7 @@ async def inject_single_file(
     if not strm_path.exists():
         raise HTTPException(404, f"STRM 文件不存在: {path}")
 
-    task = task_manager.create_task(
+    task, created = task_manager.get_or_create_task(
         relative_path=path,
         scope="file",
         force=force,
@@ -513,8 +547,9 @@ async def inject_single_file(
         timeout=config.ffprobe_timeout,
     )
 
-    background_tasks.add_task(task_manager.run_task, task, config)
-    return {"task_id": task.task_id, "status": task.status}
+    if created:
+        background_tasks.add_task(task_manager.run_task, task, config)
+    return {"task_id": task.task_id, "status": task.status, "deduplicated": not created}
 
 
 # ─── WebSocket ────────────────────────────────────────────────

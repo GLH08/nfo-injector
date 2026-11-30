@@ -11,6 +11,9 @@
 """
 
 import asyncio
+import json
+import os
+import tempfile
 import threading
 import uuid
 import time
@@ -19,9 +22,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from datetime import datetime
 
+from backend import config as config_mod
 from backend.config import AppConfig, resolve_media_path, resolve_library, split_lib_path
 from backend.nfo_handler import (
     NfoStatus, analyze_nfo, find_nfo_for_strm, inject_mediainfo, inject_mock_mediainfo_to_nfo
@@ -196,6 +200,8 @@ def probe_strm(config, strm_path, timeout, stop_event=None, log_cb=None):
 class TaskManager:
     def __init__(self):
         self._tasks: Dict[str, Task] = {}
+        self._lock = threading.Lock()
+        self._persist_lock = threading.Lock()
         self._ws_subscribers: Dict[str, Set[asyncio.Queue]] = {}
         # 线程池：max_workers 应 ≥ 最大并发数，留一些余量
         self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="ffprobe")
@@ -204,6 +210,157 @@ class TaskManager:
         self._active_ffprobe_count = 0
         self._concurrency_cond = None
         self._concurrency_loop = None
+
+        self._load_tasks()
+
+    # ─── 任务持久化 ──────────────────────────────────────────
+
+    @staticmethod
+    def _tasks_file() -> Path:
+        return config_mod.CONFIG_FILE.parent / "tasks.json"
+
+    @staticmethod
+    def _serialize_task(task: Task) -> Dict[str, Any]:
+        status_val = task.status.value if isinstance(task.status, TaskStatus) else str(task.status)
+        return {
+            "task_id": task.task_id,
+            "status": status_val,
+            "relative_path": task.relative_path,
+            "scope": task.scope,
+            "force": task.force,
+            "filter_status": list(task.filter_status),
+            "concurrency": task.concurrency,
+            "timeout": task.timeout,
+            "use_mock": task.use_mock,
+            "progress": task.progress.to_dict(),
+            "created_at": task.created_at,
+            "started_at": task.started_at,
+            "finished_at": task.finished_at,
+            "logs": [
+                {
+                    "timestamp": l.timestamp,
+                    "level": l.level,
+                    "message": l.message,
+                }
+                for l in task.logs[-500:]
+            ],
+        }
+
+    @staticmethod
+    def _deserialize_task(item: Dict[str, Any]) -> Tuple[Task, bool]:
+        status = TaskStatus(item["status"])
+        p_data = item.get("progress") or {}
+        errs = p_data.get("errors") or {}
+        progress = TaskProgress(
+            total=int(p_data.get("total", 0)),
+            processed=int(p_data.get("processed", 0)),
+            success=int(p_data.get("success", 0)),
+            skipped=int(p_data.get("skipped", 0)),
+            failed=int(p_data.get("failed", 0)),
+            cancelled=int(p_data.get("cancelled", 0)),
+            err_timeout=int(errs.get("timeout", 0)),
+            err_forbidden=int(errs.get("forbidden", 0)),
+            err_not_found=int(errs.get("not_found", 0)),
+            err_inject=int(errs.get("inject", 0)),
+            err_other=int(errs.get("other", 0)),
+        )
+        logs = [
+            TaskLog(
+                timestamp=str(l.get("timestamp", "")),
+                level=str(l.get("level", "info")),
+                message=str(l.get("message", "")),
+            )
+            for l in (item.get("logs") or [])[-500:]
+            if isinstance(l, dict)
+        ]
+        task = Task(
+            task_id=str(item["task_id"]),
+            status=status,
+            relative_path=str(item.get("relative_path", "")),
+            scope=str(item.get("scope", "recursive")),
+            force=bool(item.get("force", False)),
+            filter_status=list(item.get("filter_status") or []),
+            concurrency=int(item.get("concurrency", 1)),
+            timeout=int(item.get("timeout", 75)),
+            use_mock=bool(item.get("use_mock", False)),
+            progress=progress,
+            logs=logs,
+            created_at=str(item.get("created_at") or datetime.now().isoformat()),
+            started_at=item.get("started_at"),
+            finished_at=item.get("finished_at"),
+        )
+        interrupted = False
+        if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            now_iso = datetime.now().isoformat()
+            task.status = TaskStatus.FAILED
+            task.finished_at = now_iso
+            task.logs.append(TaskLog(
+                timestamp=now_iso,
+                level="error",
+                message="进程重启，任务中断（未续跑）",
+            ))
+            interrupted = True
+        return task, interrupted
+
+    def _load_tasks(self) -> None:
+        tasks_file = self._tasks_file()
+        try:
+            if not tasks_file.exists():
+                return
+            with open(tasks_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f"读取持久化任务文件失败 {tasks_file}: {e}")
+            return
+
+        if not isinstance(data, list):
+            logger.warning(f"持久化任务文件格式无效（预期数组）: {tasks_file}")
+            return
+
+        mutated = False
+        with self._lock:
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    task, interrupted = self._deserialize_task(item)
+                    self._tasks[task.task_id] = task
+                    if interrupted:
+                        mutated = True
+                except Exception as e:
+                    logger.warning(f"跳过损坏的任务持久化记录: {e}")
+
+        if mutated:
+            self._save_tasks()
+
+    def _save_tasks(self) -> None:
+        with self._persist_lock:
+            tmp_path: Optional[Path] = None
+            try:
+                with self._lock:
+                    payload_list = [self._serialize_task(t) for t in self._tasks.values()]
+                tasks_file = self._tasks_file()
+                tasks_file.parent.mkdir(parents=True, exist_ok=True)
+                payload = json.dumps(payload_list, indent=2, ensure_ascii=False)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(tasks_file.parent),
+                    prefix=f".{tasks_file.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = Path(f.name)
+                    f.write(payload)
+                    f.flush()
+                os.replace(tmp_path, tasks_file)
+            except Exception as e:
+                logger.warning(f"持久化任务状态失败: {e}")
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
     async def _acquire_global_slot(self, max_concurrency: int, cancel_event: asyncio.Event) -> bool:
         loop = asyncio.get_running_loop()
@@ -233,7 +390,7 @@ class TaskManager:
 
     # ─── 任务生命周期 ────────────────────────────────────────
 
-    def create_task(
+    def _create_task_unlocked(
         self,
         relative_path: str,
         scope: str,
@@ -258,6 +415,60 @@ class TaskManager:
         self._tasks[task_id] = task
         return task
 
+    def create_task(
+        self,
+        relative_path: str,
+        scope: str,
+        force: bool,
+        filter_status: List[str],
+        concurrency: int,
+        timeout: int,
+        use_mock: bool = False,
+    ) -> Task:
+        with self._lock:
+            task = self._create_task_unlocked(
+                relative_path=relative_path,
+                scope=scope,
+                force=force,
+                filter_status=filter_status,
+                concurrency=concurrency,
+                timeout=timeout,
+                use_mock=use_mock,
+            )
+        self._save_tasks()
+        return task
+
+    def get_or_create_task(
+        self,
+        relative_path: str,
+        scope: str,
+        force: bool,
+        filter_status: List[str],
+        concurrency: int,
+        timeout: int,
+        use_mock: bool = False,
+    ) -> Tuple[Task, bool]:
+        """原子查找同一 relative_path + scope 的活跃任务（PENDING/RUNNING），无则创建。"""
+        with self._lock:
+            for existing in self._tasks.values():
+                if (
+                    existing.relative_path == relative_path
+                    and existing.scope == scope
+                    and existing.status in (TaskStatus.PENDING, TaskStatus.RUNNING)
+                ):
+                    return existing, False
+            task = self._create_task_unlocked(
+                relative_path=relative_path,
+                scope=scope,
+                force=force,
+                filter_status=filter_status,
+                concurrency=concurrency,
+                timeout=timeout,
+                use_mock=use_mock,
+            )
+        self._save_tasks()
+        return task, True
+
     def get_task(self, task_id: str) -> Optional[Task]:
         return self._tasks.get(task_id)
 
@@ -281,6 +492,7 @@ class TaskManager:
         if task.status == TaskStatus.PENDING:
             task.status = TaskStatus.CANCELLED
             task.finished_at = datetime.now().isoformat()
+            self._save_tasks()
             self._emit_status(task)
             self._broadcast(task_id, {"type": "done", "task_id": task_id, "status": task.status})
             return True
@@ -295,13 +507,15 @@ class TaskManager:
         return False
 
     def clear_history(self):
-        finished = [
-            tid for tid, t in self._tasks.items()
-            if t.status in (TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED)
-        ]
-        for tid in finished:
-            del self._tasks[tid]
-            self._ws_subscribers.pop(tid, None)
+        with self._lock:
+            finished = [
+                tid for tid, t in self._tasks.items()
+                if t.status in (TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED)
+            ]
+            for tid in finished:
+                del self._tasks[tid]
+                self._ws_subscribers.pop(tid, None)
+        self._save_tasks()
 
     # ─── WebSocket ───────────────────────────────────────────
 
@@ -367,6 +581,7 @@ class TaskManager:
 
         task.status = TaskStatus.RUNNING
         task.started_at = datetime.now().isoformat()
+        self._save_tasks()
         self._emit_status(task)
 
         try:
@@ -513,6 +728,7 @@ class TaskManager:
                     self._log_error_summary(task)
 
             task.finished_at = datetime.now().isoformat()
+            self._save_tasks()
             self._emit_status(task)
             self._emit_progress(task)
             self._broadcast(task.task_id, {"type": "done", "task_id": task.task_id, "status": task.status})

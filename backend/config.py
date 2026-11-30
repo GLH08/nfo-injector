@@ -12,7 +12,7 @@ import tempfile
 import uuid
 from pathlib import Path, PurePath, PurePosixPath
 from typing import List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger("nfo-injector")
@@ -21,6 +21,19 @@ CONFIG_FILE = Path("/app/data/config.json")
 
 _ALLOWED_PROXY_SCHEMES = {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
 _ALLOWED_MEDIA_URL_SCHEMES = {"http", "https"}
+
+
+def mask_proxy_url(url: str) -> str:
+    """对代理 URL 中的 userinfo（用户名/密码）打码，保留 scheme、host、port。"""
+    if not url or not url.strip():
+        return ""
+    parts = urlsplit(url)
+    if not parts.netloc or "@" not in parts.netloc:
+        return url
+    userinfo, hostport = parts.netloc.rsplit("@", 1)
+    masked_userinfo = "***:***" if ":" in userinfo else "***"
+    masked_netloc = f"{masked_userinfo}@{hostport}"
+    return urlunsplit((parts.scheme, masked_netloc, parts.path, parts.query, parts.fragment))
 
 
 class Library(BaseModel):
